@@ -28,6 +28,10 @@ func bisect(n, m int, f, b []int, eq func(int, int) bool, step func() bool) (int
 				}
 				x := advance(v, k, d)
 				y := x - k
+				if x > n || y > m {
+					v[off+k] = x
+					continue
+				}
 				for x < n && y < m {
 					i, j := x, y
 					if side == 1 {

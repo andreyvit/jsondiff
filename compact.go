@@ -16,23 +16,34 @@ func (f *asciiFormatter) compactStrings(old, next string, d *Modified) bool {
 	}
 	i, prefix := 0, 0
 	for i < min(len(a), len(b)) {
-		f.tick()
 		_, size := utf8.DecodeRuneInString(a[i:])
 		_, otherSize := utf8.DecodeRuneInString(b[i:])
 		if size != otherSize || a[i:i+size] != b[i:i+size] {
 			break
 		}
+		f.pollBytes(size + otherSize)
 		i += size
 		prefix++
 	}
+	// A shared CR can be half of a CRLF on just one side.
+	start := i
+	if start > 0 && a[start-1] == '\r' {
+		start--
+	}
+	if (i < len(a) || i < len(b)) && f.sameLines(a[start:], b[start:]) {
+		f.escaped(AsciiDeleted, old, a)
+		f.size[len(f.size)-1]++
+		f.escaped(AsciiAdded, next, b)
+		return true
+	}
 	j, suffix := 0, 0
 	for j < min(len(a), len(b))-i {
-		f.tick()
 		_, size := utf8.DecodeLastRuneInString(a[:len(a)-j])
 		_, otherSize := utf8.DecodeLastRuneInString(b[:len(b)-j])
 		if size != otherSize || a[len(a)-j-size:len(a)-j] != b[len(b)-j-size:len(b)-j] {
 			break
 		}
+		f.pollBytes(size + otherSize)
 		j += size
 		suffix++
 	}
@@ -58,15 +69,16 @@ func (f *asciiFormatter) compactStrings(old, next string, d *Modified) bool {
 		return false
 	}
 	f.block(AsciiDeleted, old, a[i:len(a)-j], prefix, suffix)
+	f.size[len(f.size)-1]++
 	f.block(AsciiAdded, next, b[i:len(b)-j], prefix, suffix)
 	return true
 }
 
 func (f *asciiFormatter) multiline(text string) bool {
 	for len(text) > 0 {
-		n := min(len(text), 16<<10)
-		f.large(n)
-		if strings.Contains(text[:n], "\n") {
+		n := min(len(text), chunk)
+		f.pollBytes(n)
+		if strings.ContainsAny(text[:n], "\r\n") {
 			return true
 		}
 		text = text[n:]
@@ -75,19 +87,11 @@ func (f *asciiFormatter) multiline(text string) bool {
 }
 
 func (f *asciiFormatter) block(marker, key, text string, prefix, suffix int) {
-	array := f.inArray[len(f.inArray)-1]
-	if !array || f.config.ShowArrayIndex {
-		f.newLine(marker)
-		if array {
-			f.print(key)
-		} else {
-			f.print("\"")
-			f.print(key)
-			f.print("\"")
-		}
-		f.print(":")
-		f.closeLine()
-	}
+	f.newLine(marker)
+	f.printKey(key)
+	f.print(`"`)
+	f.closeLine()
+	f.push("", 0, false)
 	omitted := func(n int) {
 		if n > 0 {
 			f.addLineWith(marker, "... ["+strconv.Itoa(n)+" chars omitted] ...")
@@ -97,17 +101,69 @@ func (f *asciiFormatter) block(marker, key, text string, prefix, suffix int) {
 	for {
 		f.newLine(marker)
 		f.print("|")
-		for len(text) > 16<<10 && !strings.Contains(text[:16<<10], "\n") {
-			f.print(text[:16<<10])
-			text = text[16<<10:]
+		for len(text) > 0 {
+			n := min(len(text), chunk)
+			if i := strings.IndexAny(text[:n], "\r\n"); i >= 0 {
+				f.print(text[:i])
+				text = text[i:]
+				break
+			}
+			f.print(text[:n])
+			text = text[n:]
 		}
-		line, rest, more := strings.Cut(text, "\n")
-		f.print(line)
 		f.closeLine()
-		if !more {
+		if len(text) == 0 {
 			break
 		}
-		text = rest
+		_, text = nextByte(text)
 	}
 	omitted(suffix)
+	f.pop()
+	f.newLine(marker)
+	f.print(`"`)
+	f.printComma()
+	f.closeLine()
+}
+
+func nextByte(s string) (byte, string) {
+	if s[0] == '\r' {
+		return '\n', strings.TrimPrefix(s[1:], "\n")
+	}
+	return s[0], s[1:]
+}
+
+func (f *asciiFormatter) sameLines(a, b string) bool {
+	for len(a) > 0 && len(b) > 0 {
+		f.tick()
+		x, left := nextByte(a)
+		y, right := nextByte(b)
+		if x != y {
+			return false
+		}
+		a, b = left, right
+	}
+	return len(a) == len(b)
+}
+
+func (f *asciiFormatter) escaped(marker, key, text string) {
+	f.newLine(marker)
+	f.printKey(key)
+	f.quoted(text)
+	f.printComma()
+	f.closeLine()
+}
+
+// Quote bounded chunks without splitting UTF-8 sequences.
+func (f *asciiFormatter) quoted(text string) {
+	f.print(`"`)
+	for len(text) > 0 {
+		n := min(len(text), chunk)
+		for k := 0; k < 3 && n < len(text) && !utf8.RuneStart(text[n]); k++ {
+			n--
+		}
+		q := strconv.Quote(text[:n])
+		f.print(q[1 : len(q)-1])
+		text = text[n:]
+	}
+	f.print(`"`)
 }

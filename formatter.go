@@ -20,18 +20,21 @@ const (
 	HideUnchangedProperties
 	// CompactModifiedStrings displays multiline or abbreviated string changes
 	// as literal | lines. Join their contents with newlines. A final empty |
-	// line represents a trailing newline. Trailing spaces and carriage returns
-	// are preserved but may be invisible. Shared runs longer than 256 runes
+	// line represents a trailing newline. CR and CRLF become LF. Changes only to
+	// line endings use escaped quotes. Shared runs longer than 256 runes
 	// at either end retain 40 runes next to the change.
 	CompactModifiedStrings
 )
 
+// Format ignores incompatible deltas and panics for unsupported input types.
+// Use FormatContext or FormatTo to validate delta positions.
 func (diff Diff) Format(left any, opts ...FormatOption) string {
-	out, err := diff.FormatContext(nil, left, opts...)
+	var out strings.Builder
+	err := diff.format(nil, &out, left, true, opts...)
 	if err != nil {
 		panic(err)
 	}
-	return out
+	return out.String()
 }
 
 // FormatContext formats a diff atomically, returning an empty string on error.
@@ -44,9 +47,13 @@ func (diff Diff) FormatContext(ctx context.Context, left any, opts ...FormatOpti
 }
 
 // FormatTo streams a diff to w. Errors can leave a partial prefix in w.
+// For files and sockets, wrap w in a bufio.Writer and flush it afterward.
 // A nil context is equivalent to context.Background().
 func (diff Diff) FormatTo(ctx context.Context, w io.Writer, left any, opts ...FormatOption) (err error) {
-	f := asciiFormatter{w: w}
+	return diff.format(ctx, w, left, false, opts...)
+}
+func (diff Diff) format(ctx context.Context, w io.Writer, left any, lenient bool, opts ...FormatOption) (err error) {
+	f := asciiFormatter{w: w, lenient: lenient}
 	defer f.finish(&err)
 	f.start(ctx)
 	if w == nil {
@@ -79,6 +86,7 @@ type asciiFormatter struct {
 	progress
 	w               io.Writer
 	started, styled bool
+	lenient         bool
 	config          asciiFormatterConfig
 
 	path    []string
@@ -109,14 +117,17 @@ func (f *asciiFormatter) formatArray(left []any, df Diff) {
 	f.addLineWith(AsciiSame, "]")
 }
 
-func (f *asciiFormatter) require(ok bool) {
-	if !ok {
+func (f *asciiFormatter) require(ok bool) bool {
+	if !ok && !f.lenient {
 		f.fail(errors.New("invalid diff or mismatched input"))
 	}
+	return ok
 }
 func (f *asciiFormatter) positionOf(delta Delta) Position {
 	f.tick()
-	f.require(delta != nil && !(reflect.ValueOf(delta).Kind() == reflect.Pointer && reflect.ValueOf(delta).IsNil()))
+	if !f.require(delta != nil && !(reflect.ValueOf(delta).Kind() == reflect.Pointer && reflect.ValueOf(delta).IsNil())) {
+		return nil
+	}
 	switch d := delta.(type) {
 	case *Added:
 		return d.Position
@@ -131,7 +142,7 @@ func (f *asciiFormatter) positionOf(delta Delta) Position {
 	case *Moved:
 		return d.NewPosition
 	}
-	f.fail(errors.New("unknown delta"))
+	f.require(false)
 	return nil
 }
 
@@ -140,11 +151,18 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 	n := len(array)
 	for _, delta := range deltas {
 		pos, ok := f.positionOf(delta).(Index)
-		f.require(ok && pos >= 0)
+		if !f.require(ok && pos >= 0) {
+			continue
+		}
 		idx := int(pos)
+		if _, deleted := delta.(*Deleted); !deleted && !f.require(next[idx] == nil) {
+			continue
+		}
 		switch d := delta.(type) {
 		case *Deleted:
-			f.require(idx < len(array) && old[idx] == nil)
+			if !f.require(idx < len(array) && old[idx] == nil) {
+				continue
+			}
 			old[idx] = d
 			n--
 			continue
@@ -152,20 +170,52 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 			n++
 		case *Moved:
 			src, ok := d.OldPosition.(Index)
-			f.require(ok && src >= 0 && int(src) < len(array) && old[int(src)] == nil)
+			if !f.require(ok && src >= 0 && int(src) < len(array) && old[int(src)] == nil) {
+				continue
+			}
 			old[int(src)] = d
 		}
-		f.require(next[idx] == nil)
+
 		next[idx] = delta
 	}
+	// Remove invalid additions from the highest index down. Each one
+	// reduces the target length and can invalidate another position.
+	var positions []int
 	for idx := range next {
 		f.tick()
-		f.require(idx < n)
+		if !f.require(idx < n) {
+			positions = make([]int, 0, len(next))
+			for k := range next {
+				positions = append(positions, k)
+			}
+			sort.Ints(positions)
+			break
+		}
 	}
+	for i := len(positions) - 1; i >= 0 && positions[i] >= n; i-- {
+		idx := positions[i]
+		switch d := next[idx].(type) {
+		case *Added:
+			n--
+		case *Moved:
+			delete(old, int(d.OldPosition.(Index)))
+		}
+		delete(next, idx)
+	}
+	size := n + len(old)
+	if f.config.HideUnchangedProperties {
+		size = len(next) + len(old)
+	}
+	f.size[len(f.size)-1] = size
 	for i, j := 0, 0; i < len(array) || j < n; {
 		f.tick()
 		if d := old[i]; d != nil {
-			f.printRecursive(strconv.Itoa(i), array[i], AsciiDeleted)
+			switch x := d.(type) {
+			case *Deleted:
+				f.printRecursive(strconv.Itoa(i), x.Value, AsciiDeleted)
+			case *Moved:
+				f.printRecursive(strconv.Itoa(i), x.Value, AsciiDeleted)
+			}
 			i++
 			continue
 		}
@@ -179,7 +229,9 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 			j++
 			continue
 		}
-		f.require(i < len(array) && j < n)
+		if !f.require(i < len(array) && j < n) {
+			return
+		}
 		a, b := strconv.Itoa(i), strconv.Itoa(j)
 		label := a
 		if i != j && f.config.ShowArrayIndex {
@@ -192,33 +244,38 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 }
 
 func (f *asciiFormatter) processObject(object map[string]any, deltas []Delta) {
-	byName := map[string][]Delta{}
+	byName := map[string]Delta{}
+	var added []*Added
 	for _, d := range deltas {
 		pos, ok := f.positionOf(d).(Name)
 		_, moved := d.(*Moved)
-		f.require(ok && !moved)
-		if _, ok := d.(*Added); ok {
+		name := string(pos)
+		if !f.require(ok && !moved && byName[name] == nil) {
 			continue
 		}
-		name := string(pos)
-		_, ok = object[name]
-		f.require(ok)
-		byName[name] = append(byName[name], d)
+		_, exists := object[name]
+		a, add := d.(*Added)
+		if !f.require(exists != add) {
+			continue
+		}
+		byName[name] = d
+		if add {
+			added = append(added, a)
+		}
+	}
+	if f.config.compact {
+		size := len(object) + len(added)
+		if f.config.HideUnchangedProperties {
+			size = len(byName)
+		}
+		f.size[len(f.size)-1] = size
 	}
 	for _, name := range f.sortedKeys(object) {
-		ds := byName[name]
-		if len(ds) == 0 {
-			f.processItem(object[name], nil, name, name, name)
-		}
-		for _, d := range ds {
-			f.processItem(object[name], d, name, name, name)
-		}
+		f.processItem(object[name], byName[name], name, name, name)
 	}
-	for _, delta := range deltas {
+	for _, d := range added {
 		f.tick()
-		if d, ok := delta.(*Added); ok {
-			f.printRecursive(d.Position.String(), d.Value, AsciiAdded)
-		}
+		f.printRecursive(d.Position.String(), d.Value, AsciiAdded)
 	}
 }
 
@@ -233,7 +290,6 @@ func (f *asciiFormatter) processItem(value any, delta Delta, label, old, next st
 		f.printRecursive(old, d.Value, AsciiDeleted)
 	case *Modified:
 		if f.config.compact && f.compactStrings(old, next, d) {
-			f.size[len(f.size)-1]--
 			return
 		}
 		saved := f.size[len(f.size)-1]
@@ -242,6 +298,12 @@ func (f *asciiFormatter) processItem(value any, delta Delta, label, old, next st
 		f.printRecursive(next, d.NewValue, AsciiAdded)
 	case *Array, *Object:
 		_, array := d.(*Array)
+		_, isArray := value.([]any)
+		_, isObject := value.(map[string]any)
+		if !f.require(array && isArray || !array && isObject) {
+			f.processItem(value, nil, label, old, next)
+			return
+		}
 		open, close := "{", "}"
 		if array {
 			open, close = "[", "]"
@@ -251,13 +313,11 @@ func (f *asciiFormatter) processItem(value any, delta Delta, label, old, next st
 		f.print(open)
 		f.closeLine()
 		if array {
-			a, ok := value.([]any)
-			f.require(ok)
+			a := value.([]any)
 			f.push(label, len(a), true)
 			f.processArray(a, d.(*Array).Deltas)
 		} else {
-			o, ok := value.(map[string]any)
-			f.require(ok)
+			o := value.(map[string]any)
 			f.push(label, len(o), false)
 			f.processObject(o, d.(*Object).Deltas)
 		}
@@ -318,6 +378,11 @@ func (f *asciiFormatter) closeLine() {
 }
 func (f *asciiFormatter) printKey(name string) {
 	if !f.inArray[len(f.inArray)-1] {
+		if f.config.compact && f.multiline(name) {
+			f.quoted(name)
+			f.print(": ")
+			return
+		}
 		f.print("\"")
 		f.print(name)
 		f.print("\": ")
@@ -346,12 +411,7 @@ func (f *asciiFormatter) printValue(value any) {
 	}
 }
 func (f *asciiFormatter) print(a string) {
-	const chunk = 16 << 10
-	large := len(a) >= chunk
 	for len(a) > 0 {
-		if large {
-			f.check()
-		}
 		size := min(len(a), chunk)
 		n, err := io.WriteString(f.w, a[:size])
 		if err != nil {
@@ -360,6 +420,7 @@ func (f *asciiFormatter) print(a string) {
 		if n != size {
 			f.fail(io.ErrShortWrite)
 		}
+		f.pollBytes(size)
 		a = a[size:]
 	}
 }
@@ -405,6 +466,10 @@ func (f *asciiFormatter) printRecursive(name string, value any, marker string) {
 		f.closeLine()
 
 	default:
+		if text, ok := value.(string); ok && f.config.compact && f.multiline(text) {
+			f.block(marker, name, text, 0, 0)
+			return
+		}
 		f.newLine(marker)
 		f.printKey(name)
 		f.printValue(value)
@@ -420,10 +485,24 @@ func (p *progress) sortedKeys(m map[string]any) (keys []string) {
 		p.tick()
 		keys = append(keys, key)
 	}
-	if p.ctx == nil || len(keys) < 64 {
+	if p.ctx == nil {
 		sort.Strings(keys)
 	} else {
-		sort.Slice(keys, func(i, j int) bool { p.tick(); return keys[i] < keys[j] })
+		sort.Slice(keys, func(i, j int) bool {
+			p.tick()
+			a, b := keys[i], keys[j]
+			for {
+				n := min(len(a), len(b), chunk)
+				p.pollBytes(n)
+				if c := strings.Compare(a[:n], b[:n]); c != 0 {
+					return c < 0
+				}
+				if n < chunk {
+					return len(a) < len(b)
+				}
+				a, b = a[n:], b[n:]
+			}
+		})
 	}
 	return
 }

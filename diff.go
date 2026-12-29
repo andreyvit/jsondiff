@@ -161,9 +161,9 @@ func jsonEqual(s *diffState, a, b any) bool {
 }
 
 type candidate struct {
-	index, gap int
-	value      any
-	cost       int64
+	index, gap, id int
+	value          any
+	cost           int64
 }
 
 func CompareArrays(left, right []any) Diff {
@@ -173,103 +173,83 @@ func CompareArrays(left, right []any) Diff {
 	return compareRootArrays(newState(), left, right)
 }
 func compareRootArrays(s *diffState, a, b []any) Diff {
-	// Check a singleton only at the root. Repeating the subtree scan at
-	// every nested singleton would make a deep chain quadratic.
 	if len(a) == 1 && len(b) == 1 && jsonEqual(s, a[0], b[0]) {
 		return Diff{}
 	}
-	return compareArrays(s, a, b)
+	return compareArrayRange(s, a, b, true)
+}
+
+// Nested scans can revisit the same subtree at every level. Price both
+// containers before probing, independent of the map traversal order.
+func trimEqual(s *diffState, a, b any) bool {
+	switch a.(type) {
+	case []any, map[string]any:
+		if reflect.TypeOf(a) != reflect.TypeOf(b) {
+			return false
+		}
+		w := weight(s, a, s.budget)
+		if !s.spend(w) {
+			return false
+		}
+		v := weight(s, b, s.budget)
+		if !s.spend(v) || w != v {
+			return false
+		}
+	case string:
+		if !s.spend(int64(len(a.(string)))) {
+			return false
+		}
+	}
+	return jsonEqual(s, a, b)
 }
 func compareArrays(s *diffState, a, b []any) Diff {
+	return compareArrayRange(s, a, b, false)
+}
+func compareArrayRange(s *diffState, a, b []any, root bool) Diff {
 	out := Diff{}
 	if len(a) == 1 && len(b) == 1 {
-		if same, d := compareValues(s, Index(0), a[0], b[0]); !same {
+		same, d := compareValues(s, Index(0), a[0], b[0])
+		s.tick()
+		if !same {
 			out = append(out, d)
 		}
 		return out
 	}
+	// At the root each trim visits disjoint subtrees only once.
+	equal := trimEqual
+	if root {
+		equal = jsonEqual
+	}
 	start := 0
-	for start < min(len(a), len(b)) && s.budget > 0 && jsonEqual(s, a[start], b[start]) {
+	for start < min(len(a), len(b)) && s.budget > 0 && equal(s, a[start], b[start]) {
 		start++
 	}
-	if start == len(a) && start == len(b) {
-		return out
+	for start < min(len(a), len(b)) && s.budget > 0 && equal(s, a[len(a)-1], b[len(b)-1]) {
+		a, b = a[:len(a)-1], b[:len(b)-1]
 	}
-	if s.budget == 0 {
-		return positional(s, out, a, b, 0)
+	if s.budget == 0 || start == min(len(a), len(b)) || len(a) == start+1 && len(b) == start+1 {
+		return positional(s, out, a, b, start)
 	}
-	weights := func(v []any) []int64 {
-		s.large(len(v) - start)
-		w := make([]int64, len(v)-start)
-		for i := range w {
-			s.tick()
-			w[i] = weight(s, v[start+i], s.budget)
-			if !s.spend(w[i]) {
-				break
-			}
-		}
-		return w
-	}
-	wa, wb := weights(a), weights(b)
+	wa, wb := canonical(s, a[start:], b[start:])
 	if s.budget == 0 {
 		return positional(s, out, a, b, start)
 	}
-	floor := s.budget - s.budget/4
-	pairs := lcsIndexPairs(s, len(wa), len(wb), func(i, j int) (int64, bool) {
-		cost := min(wa[i], wb[j])
-		return cost, cost <= s.budget-floor && jsonEqual(s, a[start+i], b[start+j])
-	})
-	collect := func(v []any, w []int64, left bool) []candidate {
+	pairs := lcsIndexPairs(s, len(wa), len(wb), func(i, j int) (int64, bool) { return 1, wa[i].id == wb[j].id })
+	collect := func(v []any, w []element, left bool) []candidate {
 		var c []candidate
 		gap := 0
-		for i, cost := range w {
+		for i, e := range w {
 			s.tick()
 			if gap < len(pairs) && ((left && pairs[gap].Left == i) || (!left && pairs[gap].Right == i)) {
 				gap++
 				continue
 			}
-			c = append(c, candidate{i + start, gap, v[i+start], cost + 8})
+			c = append(c, candidate{i + start, gap, e.id, v[i+start], e.cost})
 		}
 		return c
 	}
 	l, r := collect(a, wa, true), collect(b, wb, false)
-	s.large(len(r))
-	used := make([]bool, len(r))
-	free := l[:0]
-	for _, x := range l {
-		s.tick()
-		moved := false
-		for j, y := range r {
-			s.tick()
-			if !s.spend(1) {
-				break
-			}
-			if used[j] {
-				continue
-			}
-			if !s.spend(min(x.cost, y.cost) - 8) {
-				break
-			}
-			if jsonEqual(s, x.value, y.value) {
-				used[j] = true
-				moved = true
-				out = append(out, NewMoved(Index(x.index), Index(y.index), x.value))
-				break
-			}
-		}
-		if !moved {
-			free = append(free, x)
-		}
-	}
-	l = free
-	free = r[:0]
-	for j, x := range r {
-		s.tick()
-		if !used[j] {
-			free = append(free, x)
-		}
-	}
-	r = free
+	out, l, r = maybeMoved(s, out, l, r)
 	for gap := 0; gap <= len(pairs); gap++ {
 		s.tick()
 		i, j := 0, 0
@@ -321,14 +301,18 @@ func pairGap(s *diffState, out Diff, l, r []candidate) Diff {
 			b += y.cost
 		}
 		width := int64(n - m + 1)
-		if s.spend(2 * (width*a + min(int64(m), width)*b)) {
+		price := bandPrice(width, int64(m), a, b, s.budget)
+		if price <= s.budget {
+			s.spend(price)
+			allowance := price
 			s.large(m)
 			match = align(m, n, func(i, j int) int64 {
 				s.tick()
-				if s.budget == 0 {
-					return 0
-				}
 				x, y := short[i], long[j]
+				if x.cost > allowance || y.cost > allowance-x.cost {
+					return -1
+				}
+				allowance -= x.cost + y.cost
 				if flip {
 					x, y = y, x
 				}
@@ -338,9 +322,6 @@ func pairGap(s *diffState, out Diff, l, r []candidate) Diff {
 				}
 				return int64(similarity(s, d) * (1 << 30))
 			})
-			if s.budget == 0 {
-				match = nil
-			}
 		}
 	}
 	i := 0

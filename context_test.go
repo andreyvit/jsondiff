@@ -148,11 +148,11 @@ func (w *limitWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 func TestStreaming(t *testing.T) {
-	a, b := []any{"a", "b", map[string]any{"x": "y"}}, []any{"b", "a", map[string]any{"x": "z"}}
+	a, b := []any{"a", "b", map[string]any{"x": "y\n"}}, []any{"b", "a", map[string]any{"x": "z\n"}}
 	d := CompareArrays(a, b)
-	for mask := 0; mask < 8; mask++ {
+	for mask := 0; mask < 16; mask++ {
 		var opts []FormatOption
-		for i := 0; i < 3; i++ {
+		for i := 0; i < 4; i++ {
 			if mask&(1<<i) != 0 {
 				opts = append(opts, FormatOption(i))
 			}

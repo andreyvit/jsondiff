@@ -6,9 +6,10 @@ import "context"
 // Only the private stop signal is caught. Caller panics propagate unchanged.
 type stop struct{}
 type progress struct {
-	ctx  context.Context
-	work uint
-	err  error
+	ctx   context.Context
+	work  uint
+	bytes int
+	err   error
 }
 
 func (p *progress) finish(err *error) {
@@ -64,4 +65,14 @@ func CompareArraysContext(ctx context.Context, left, right []any) (d Diff, err e
 	defer s.finish(&err)
 	s.start(ctx)
 	return compareRootArrays(s, left, right), nil
+}
+
+const chunk = 16 << 10
+
+func (p *progress) pollBytes(n int) {
+	p.bytes += n
+	if p.bytes >= chunk {
+		p.bytes %= chunk
+		p.check()
+	}
 }

@@ -80,6 +80,9 @@ func TestBudget(t *testing.T) {
 		d := compareArrays(&diffState{budget: budget}, a, b)
 		checkLabels(t, a, b, d)
 		for _, v := range d {
+			if x, ok := v.(*Moved); ok && x.OldPosition == x.NewPosition {
+				t.Fatal(d)
+			}
 			if x, ok := v.(*Modified); ok && x.OldValue == x.NewValue {
 				t.Fatal(d)
 			}
