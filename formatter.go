@@ -18,6 +18,12 @@ const (
 	ShowArrayIndex FormatOption = iota
 	Colored
 	HideUnchangedProperties
+	// CompactModifiedStrings displays multiline or abbreviated string changes
+	// as literal | lines. Join their contents with newlines. A final empty |
+	// line represents a trailing newline. Trailing spaces and carriage returns
+	// are preserved but may be invisible. Shared runs longer than 256 runes
+	// at either end retain 40 runes next to the change.
+	CompactModifiedStrings
 )
 
 func (diff Diff) Format(left any, opts ...FormatOption) string {
@@ -51,6 +57,8 @@ func (diff Diff) FormatTo(ctx context.Context, w io.Writer, left any, opts ...Fo
 		switch opt {
 		case ShowArrayIndex:
 			f.config.ShowArrayIndex = true
+		case CompactModifiedStrings:
+			f.config.compact = true
 		case Colored:
 			f.config.Coloring = true
 		case HideUnchangedProperties:
@@ -79,6 +87,7 @@ type asciiFormatter struct {
 }
 
 type asciiFormatterConfig struct {
+	compact                 bool
 	ShowArrayIndex          bool
 	Coloring                bool
 	HideUnchangedProperties bool
@@ -223,6 +232,10 @@ func (f *asciiFormatter) processItem(value any, delta Delta, label, old, next st
 	case *Deleted:
 		f.printRecursive(old, d.Value, AsciiDeleted)
 	case *Modified:
+		if f.config.compact && f.compactStrings(old, next, d) {
+			f.size[len(f.size)-1]--
+			return
+		}
 		saved := f.size[len(f.size)-1]
 		f.printRecursive(old, d.OldValue, AsciiDeleted)
 		f.size[len(f.size)-1] = saved
