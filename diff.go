@@ -14,8 +14,9 @@ func CompareObjects(left, right map[string]any) Diff {
 func compareObjects(s *diffState, left, right map[string]any) Diff {
 	deltas := make([]Delta, 0)
 
-	names := sortedKeys(left) // stabilize delta order
+	names := s.sortedKeys(left) // stabilize delta order
 	for _, name := range names {
+		s.tick()
 		if rightValue, ok := right[name]; ok {
 			same, delta := compareValues(s, Name(name), left[name], rightValue)
 			if !same {
@@ -26,8 +27,9 @@ func compareObjects(s *diffState, left, right map[string]any) Diff {
 		}
 	}
 
-	names = sortedKeys(right) // stabilize delta order
+	names = s.sortedKeys(right) // stabilize delta order
 	for _, name := range names {
+		s.tick()
 		if _, ok := left[name]; !ok {
 			deltas = append(deltas, NewAdded(Name(name), right[name]))
 		}
@@ -37,6 +39,7 @@ func compareObjects(s *diffState, left, right map[string]any) Diff {
 }
 
 func compareValues(s *diffState, position Position, left, right any) (same bool, delta Delta) {
+	s.tick()
 	if reflect.TypeOf(left) != reflect.TypeOf(right) {
 		return false, NewModified(position, left, right)
 	}
@@ -68,10 +71,14 @@ func compareValues(s *diffState, position Position, left, right any) (same bool,
 
 const defaultBudget = 4_000_000
 
-type diffState struct{ budget int64 }
+type diffState struct {
+	progress
+	budget int64
+}
 
 func newState() *diffState { return &diffState{budget: defaultBudget} }
 func (s *diffState) spend(n int64) bool {
+	s.tick()
 	if n > s.budget {
 		s.budget = 0
 		return false
@@ -83,6 +90,7 @@ func (s *diffState) spend(n int64) bool {
 // Price entire subtrees before testing equality. A failed match can visit
 // keys in any order without changing how much budget remains.
 func weight(s *diffState, v any, limit int64) int64 {
+	s.tick()
 	n := int64(1)
 	switch x := v.(type) {
 	case string:
@@ -105,8 +113,24 @@ func weight(s *diffState, v any, limit int64) int64 {
 	return min(n, limit+1)
 }
 func jsonEqual(s *diffState, a, b any) bool {
+	s.tick()
 	switch x := a.(type) {
-	case nil, bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+	case string:
+		y, ok := b.(string)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		if s.ctx != nil {
+			for len(x) > 1024 {
+				s.check()
+				if x[:1024] != y[:1024] {
+					return false
+				}
+				x, y = x[1024:], y[1024:]
+			}
+		}
+		return x == y
+	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return a == b
 	case []any:
 		y, ok := b.([]any)
@@ -175,8 +199,10 @@ func compareArrays(s *diffState, a, b []any) Diff {
 		return positional(s, out, a, b, 0)
 	}
 	weights := func(v []any) []int64 {
+		s.large(len(v) - start)
 		w := make([]int64, len(v)-start)
 		for i := range w {
+			s.tick()
 			w[i] = weight(s, v[start+i], s.budget)
 			if !s.spend(w[i]) {
 				break
@@ -197,6 +223,7 @@ func compareArrays(s *diffState, a, b []any) Diff {
 		var c []candidate
 		gap := 0
 		for i, cost := range w {
+			s.tick()
 			if gap < len(pairs) && ((left && pairs[gap].Left == i) || (!left && pairs[gap].Right == i)) {
 				gap++
 				continue
@@ -206,11 +233,14 @@ func compareArrays(s *diffState, a, b []any) Diff {
 		return c
 	}
 	l, r := collect(a, wa, true), collect(b, wb, false)
+	s.large(len(r))
 	used := make([]bool, len(r))
 	free := l[:0]
 	for _, x := range l {
+		s.tick()
 		moved := false
 		for j, y := range r {
+			s.tick()
 			if !s.spend(1) {
 				break
 			}
@@ -234,17 +264,21 @@ func compareArrays(s *diffState, a, b []any) Diff {
 	l = free
 	free = r[:0]
 	for j, x := range r {
+		s.tick()
 		if !used[j] {
 			free = append(free, x)
 		}
 	}
 	r = free
 	for gap := 0; gap <= len(pairs); gap++ {
+		s.tick()
 		i, j := 0, 0
 		for i < len(l) && l[i].gap == gap {
+			s.tick()
 			i++
 		}
 		for j < len(r) && r[j].gap == gap {
+			s.tick()
 			j++
 		}
 		out = pairGap(s, out, l[:i], r[:j])
@@ -254,6 +288,7 @@ func compareArrays(s *diffState, a, b []any) Diff {
 }
 func positional(s *diffState, out Diff, a, b []any, start int) Diff {
 	for i := start; i < max(len(a), len(b)); i++ {
+		s.tick()
 		switch {
 		case i >= len(a):
 			out = append(out, NewAdded(Index(i), b[i]))
@@ -278,14 +313,18 @@ func pairGap(s *diffState, out Diff, l, r []candidate) Diff {
 	if m > 0 && m < n && s.budget > 0 {
 		var a, b int64
 		for _, x := range short {
+			s.tick()
 			a += x.cost
 		}
 		for _, y := range long {
+			s.tick()
 			b += y.cost
 		}
 		width := int64(n - m + 1)
 		if s.spend(2 * (width*a + min(int64(m), width)*b)) {
+			s.large(m)
 			match = align(m, n, func(i, j int) int64 {
+				s.tick()
 				if s.budget == 0 {
 					return 0
 				}
@@ -306,6 +345,7 @@ func pairGap(s *diffState, out Diff, l, r []candidate) Diff {
 	}
 	i := 0
 	for j, y := range long {
+		s.tick()
 		if i < m && (match == nil || match[i] == j) {
 			x := short[i]
 			if flip {

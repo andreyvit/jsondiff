@@ -22,6 +22,7 @@ func ratio(a, b float64) float64 {
 	return unit(r)
 }
 func similarity(s *diffState, d Delta) float64 {
+	s.tick()
 	var children []Delta
 	switch x := d.(type) {
 	case *Modified:
@@ -56,7 +57,10 @@ func similarity(s *diffState, d Delta) float64 {
 }
 
 func stringSimilarity(s *diffState, a, b string) float64 {
-	if a == b {
+	if s.ctx == nil && a == b {
+		return 1
+	}
+	if len(a) == 0 && len(b) == 0 {
 		return 1
 	}
 	if len(a) == 0 || len(b) == 0 {
@@ -69,6 +73,7 @@ func stringSimilarity(s *diffState, a, b string) float64 {
 		if x != y {
 			break
 		}
+		s.tick()
 		common++
 		a, b = a[n:], b[m:]
 	}
@@ -78,15 +83,28 @@ func stringSimilarity(s *diffState, a, b string) float64 {
 		if x != y {
 			break
 		}
+		s.tick()
 		common++
 		a, b = a[:len(a)-n], b[:len(b)-m]
 	}
-	n, m := utf8.RuneCountInString(a), utf8.RuneCountInString(b)
+	count := func(v string) int {
+		if s.ctx == nil {
+			return utf8.RuneCountInString(v)
+		}
+		n := 0
+		for range v {
+			s.tick()
+			n++
+		}
+		return n
+	}
+	n, m := count(a), count(b)
 	matches := common
 	if n > 0 && m > 0 && s.budget > 0 {
 		if len(a) == n && len(b) == m && utf8.ValidString(a) && utf8.ValidString(b) {
 			matches += length(s, n, m, func(i, j int) bool { return a[i] == b[j] })
 		} else {
+			s.large(n + m)
 			x, y := []rune(a), []rune(b)
 			matches += length(s, n, m, func(i, j int) bool { return x[i] == y[j] })
 		}

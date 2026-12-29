@@ -66,6 +66,7 @@ func lcsIndexPairs(s *diffState, n, m int, check func(int, int) (int64, bool)) [
 	}
 	floor := s.budget - s.budget/4
 	step := func() bool {
+		s.tick()
 		if s.budget <= floor {
 			return false
 		}
@@ -73,6 +74,7 @@ func lcsIndexPairs(s *diffState, n, m int, check func(int, int) (int64, bool)) [
 		return true
 	}
 	eq := func(i, j int) bool {
+		s.tick()
 		if s.budget <= floor {
 			return false
 		}
@@ -85,6 +87,7 @@ func lcsIndexPairs(s *diffState, n, m int, check func(int, int) (int64, bool)) [
 		return ok
 	}
 	radius := min(n+m, int(math.Sqrt(float64(s.budget-floor)))+2)
+	s.large(radius)
 	f, b := make([]int, 2*radius+1), make([]int, 2*radius+1)
 	var pairs []lcsIndexPair
 	type box struct{ i, j, endI, endJ int }
@@ -96,6 +99,7 @@ func lcsIndexPairs(s *diffState, n, m int, check func(int, int) (int64, bool)) [
 		// Negative endJ marks an already verified common suffix.
 		if v < 0 {
 			for i < u {
+				s.tick()
 				pairs = append(pairs, lcsIndexPair{i, j})
 				i++
 				j++

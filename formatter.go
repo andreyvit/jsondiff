@@ -1,8 +1,11 @@
 package jsondiff
 
 import (
-	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,8 +21,33 @@ const (
 )
 
 func (diff Diff) Format(left any, opts ...FormatOption) string {
-	f := asciiFormatter{left: left}
+	out, err := diff.FormatContext(nil, left, opts...)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
+// FormatContext formats a diff atomically, returning an empty string on error.
+func (diff Diff) FormatContext(ctx context.Context, left any, opts ...FormatOption) (string, error) {
+	var b strings.Builder
+	if err := diff.FormatTo(ctx, &b, left, opts...); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+// FormatTo streams a diff to w. Errors can leave a partial prefix in w.
+// A nil context is equivalent to context.Background().
+func (diff Diff) FormatTo(ctx context.Context, w io.Writer, left any, opts ...FormatOption) (err error) {
+	f := asciiFormatter{w: w}
+	defer f.finish(&err)
+	f.start(ctx)
+	if w == nil {
+		return errors.New("nil writer")
+	}
 	for _, opt := range opts {
+		f.tick()
 		switch opt {
 		case ShowArrayIndex:
 			f.config.ShowArrayIndex = true
@@ -29,37 +57,31 @@ func (diff Diff) Format(left any, opts ...FormatOption) string {
 			f.config.HideUnchangedProperties = true
 		}
 	}
-	if v, ok := f.left.(map[string]any); ok {
+	if v, ok := left.(map[string]any); ok {
 		f.formatObject(v, diff)
-	} else if v, ok := f.left.([]any); ok {
+	} else if v, ok := left.([]any); ok {
 		f.formatArray(v, diff)
 	} else {
-		panic(fmt.Errorf("expected map[string]any or []any, got %T",
-			f.left))
+		return fmt.Errorf("expected map[string]any or []any, got %T", left)
 	}
-	return strings.TrimRight(f.buffer.String(), "\n")
+	return nil
 }
 
 type asciiFormatter struct {
-	left    any
-	config  asciiFormatterConfig
-	buffer  bytes.Buffer
+	progress
+	w               io.Writer
+	started, styled bool
+	config          asciiFormatterConfig
+
 	path    []string
 	size    []int
 	inArray []bool
-	line    *asciiLine
 }
 
 type asciiFormatterConfig struct {
 	ShowArrayIndex          bool
 	Coloring                bool
 	HideUnchangedProperties bool
-}
-
-type asciiLine struct {
-	marker string
-	indent int
-	buffer *bytes.Buffer
 }
 
 func (f *asciiFormatter) formatObject(left map[string]any, df Diff) {
@@ -78,7 +100,14 @@ func (f *asciiFormatter) formatArray(left []any, df Diff) {
 	f.addLineWith(AsciiSame, "]")
 }
 
-func positionOf(delta Delta) Position {
+func (f *asciiFormatter) require(ok bool) {
+	if !ok {
+		f.fail(errors.New("invalid diff or mismatched input"))
+	}
+}
+func (f *asciiFormatter) positionOf(delta Delta) Position {
+	f.tick()
+	f.require(delta != nil && !(reflect.ValueOf(delta).Kind() == reflect.Pointer && reflect.ValueOf(delta).IsNil()))
 	switch d := delta.(type) {
 	case *Added:
 		return d.Position
@@ -93,27 +122,39 @@ func positionOf(delta Delta) Position {
 	case *Moved:
 		return d.NewPosition
 	}
-	panic("unknown delta")
+	f.fail(errors.New("unknown delta"))
+	return nil
 }
 
 func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 	old, next := map[int]Delta{}, map[int]Delta{}
 	n := len(array)
 	for _, delta := range deltas {
-		idx := int(positionOf(delta).(Index))
+		pos, ok := f.positionOf(delta).(Index)
+		f.require(ok && pos >= 0)
+		idx := int(pos)
 		switch d := delta.(type) {
 		case *Deleted:
+			f.require(idx < len(array) && old[idx] == nil)
 			old[idx] = d
 			n--
 			continue
 		case *Added:
 			n++
 		case *Moved:
-			old[int(d.OldPosition.(Index))] = d
+			src, ok := d.OldPosition.(Index)
+			f.require(ok && src >= 0 && int(src) < len(array) && old[int(src)] == nil)
+			old[int(src)] = d
 		}
+		f.require(next[idx] == nil)
 		next[idx] = delta
 	}
+	for idx := range next {
+		f.tick()
+		f.require(idx < n)
+	}
 	for i, j := 0, 0; i < len(array) || j < n; {
+		f.tick()
 		if d := old[i]; d != nil {
 			f.printRecursive(strconv.Itoa(i), array[i], AsciiDeleted)
 			i++
@@ -129,6 +170,7 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 			j++
 			continue
 		}
+		f.require(i < len(array) && j < n)
 		a, b := strconv.Itoa(i), strconv.Itoa(j)
 		label := a
 		if i != j && f.config.ShowArrayIndex {
@@ -143,13 +185,18 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 func (f *asciiFormatter) processObject(object map[string]any, deltas []Delta) {
 	byName := map[string][]Delta{}
 	for _, d := range deltas {
+		pos, ok := f.positionOf(d).(Name)
+		_, moved := d.(*Moved)
+		f.require(ok && !moved)
 		if _, ok := d.(*Added); ok {
 			continue
 		}
-		name := string(positionOf(d).(Name))
+		name := string(pos)
+		_, ok = object[name]
+		f.require(ok)
 		byName[name] = append(byName[name], d)
 	}
-	for _, name := range sortedKeys(object) {
+	for _, name := range f.sortedKeys(object) {
 		ds := byName[name]
 		if len(ds) == 0 {
 			f.processItem(object[name], nil, name, name, name)
@@ -159,6 +206,7 @@ func (f *asciiFormatter) processObject(object map[string]any, deltas []Delta) {
 		}
 	}
 	for _, delta := range deltas {
+		f.tick()
 		if d, ok := delta.(*Added); ok {
 			f.printRecursive(d.Position.String(), d.Value, AsciiAdded)
 		}
@@ -166,6 +214,7 @@ func (f *asciiFormatter) processObject(object map[string]any, deltas []Delta) {
 }
 
 func (f *asciiFormatter) processItem(value any, delta Delta, label, old, next string) {
+	f.tick()
 	switch d := delta.(type) {
 	case nil:
 		if !f.config.HideUnchangedProperties {
@@ -189,11 +238,13 @@ func (f *asciiFormatter) processItem(value any, delta Delta, label, old, next st
 		f.print(open)
 		f.closeLine()
 		if array {
-			a := value.([]any)
+			a, ok := value.([]any)
+			f.require(ok)
 			f.push(label, len(a), true)
 			f.processArray(a, d.(*Array).Deltas)
 		} else {
-			o := value.(map[string]any)
+			o, ok := value.(map[string]any)
+			f.require(ok)
 			f.push(label, len(o), false)
 			f.processObject(o, d.(*Object).Deltas)
 		}
@@ -229,69 +280,75 @@ func (f *asciiFormatter) pop() {
 }
 
 func (f *asciiFormatter) addLineWith(marker string, value string) {
-	f.line = &asciiLine{
-		marker: marker,
-		indent: len(f.path),
-		buffer: bytes.NewBufferString(value),
-	}
+	f.newLine(marker)
+	f.print(value)
 	f.closeLine()
 }
-
 func (f *asciiFormatter) newLine(marker string) {
-	f.line = &asciiLine{
-		marker: marker,
-		indent: len(f.path),
-		buffer: bytes.NewBuffer([]byte{}),
+	f.tick()
+	if f.started {
+		f.print("\n")
 	}
+	f.started = true
+	style, ok := AsciiStyles[marker]
+	f.styled = f.config.Coloring && ok
+	if f.styled {
+		f.print("\x1b[" + style + "m")
+	}
+	f.print(marker)
+	f.print(strings.Repeat("  ", min(len(f.path), 64)))
 }
-
 func (f *asciiFormatter) closeLine() {
-	style, ok := AsciiStyles[f.line.marker]
-	if f.config.Coloring && ok {
-		f.buffer.WriteString("\x1b[" + style + "m")
+	if f.styled {
+		f.print("\x1b[0m")
 	}
-
-	f.buffer.WriteString(f.line.marker)
-	for n := 0; n < min(64, f.line.indent); n++ {
-		f.buffer.WriteString("  ")
-	}
-	f.buffer.Write(f.line.buffer.Bytes())
-
-	if f.config.Coloring && ok {
-		f.buffer.WriteString("\x1b[0m")
-	}
-
-	f.buffer.WriteRune('\n')
 }
-
 func (f *asciiFormatter) printKey(name string) {
 	if !f.inArray[len(f.inArray)-1] {
-		fmt.Fprintf(f.line.buffer, `"%s": `, name)
+		f.print("\"")
+		f.print(name)
+		f.print("\": ")
 	} else if f.config.ShowArrayIndex {
-		fmt.Fprintf(f.line.buffer, `%s: `, name)
+		f.print(name)
+		f.print(": ")
 	}
 }
-
 func (f *asciiFormatter) printComma() {
-	f.size[len(f.size)-1]--
-	if f.size[len(f.size)-1] > 0 {
-		f.line.buffer.WriteRune(',')
+	i := len(f.size) - 1
+	f.size[i]--
+	if f.size[i] > 0 {
+		f.print(",")
 	}
 }
-
 func (f *asciiFormatter) printValue(value any) {
-	switch value.(type) {
+	switch v := value.(type) {
 	case string:
-		fmt.Fprintf(f.line.buffer, `"%s"`, value)
+		f.print("\"")
+		f.print(v)
+		f.print("\"")
 	case nil:
-		f.line.buffer.WriteString("null")
+		f.print("null")
 	default:
-		fmt.Fprintf(f.line.buffer, `%#v`, value)
+		f.print(fmt.Sprintf("%#v", v))
 	}
 }
-
 func (f *asciiFormatter) print(a string) {
-	f.line.buffer.WriteString(a)
+	const chunk = 16 << 10
+	large := len(a) >= chunk
+	for len(a) > 0 {
+		if large {
+			f.check()
+		}
+		size := min(len(a), chunk)
+		n, err := io.WriteString(f.w, a[:size])
+		if err != nil {
+			f.fail(err)
+		}
+		if n != size {
+			f.fail(io.ErrShortWrite)
+		}
+		a = a[size:]
+	}
 }
 
 func (f *asciiFormatter) printRecursive(name string, value any, marker string) {
@@ -305,7 +362,7 @@ func (f *asciiFormatter) printRecursive(name string, value any, marker string) {
 		size := len(v)
 		f.push(name, size, false)
 
-		keys := sortedKeys(v)
+		keys := f.sortedKeys(v)
 		for _, key := range keys {
 			f.printRecursive(key, v[key], marker)
 		}
@@ -343,11 +400,17 @@ func (f *asciiFormatter) printRecursive(name string, value any, marker string) {
 	}
 }
 
-func sortedKeys(m map[string]any) (keys []string) {
+func (p *progress) sortedKeys(m map[string]any) (keys []string) {
+	p.large(len(m))
 	keys = make([]string, 0, len(m))
 	for key := range m {
+		p.tick()
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	if p.ctx == nil || len(keys) < 64 {
+		sort.Strings(keys)
+	} else {
+		sort.Slice(keys, func(i, j int) bool { p.tick(); return keys[i] < keys[j] })
+	}
 	return
 }
