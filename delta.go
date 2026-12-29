@@ -1,6 +1,8 @@
 package jsondiff
 
 // A Delta represents an atomic difference between two JSON objects.
+// Array positions refer to the old index for Deleted and the new index for
+// Added, Modified, Object and Array. Moved records both indices.
 type Delta interface {
 	// Similarity ranges from 0 (completely different) to 1 (completely equal).
 	Similarity() float64

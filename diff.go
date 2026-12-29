@@ -239,10 +239,10 @@ func maximizeSimilarities(left []maybe, right []maybe) (resultDeltas []Delta, fr
 		}
 	}
 	for ; x < sizeX-1; x++ {
-		freeLeft = append(freeLeft, left[x-1])
+		freeLeft = append(freeLeft, left[x])
 	}
 	for ; y < sizeY-1; y++ {
-		freeRight = append(freeRight, right[y-1])
+		freeRight = append(freeRight, right[y])
 	}
 
 	return resultDeltas, freeLeft, freeRight

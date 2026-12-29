@@ -2,9 +2,9 @@ package jsondiff
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -78,128 +78,131 @@ func (f *asciiFormatter) formatArray(left []any, df Diff) {
 	f.addLineWith(AsciiSame, "]")
 }
 
-func (f *asciiFormatter) processArray(array []any, deltas []Delta) error {
-	patchedIndex := 0
-	for index, value := range array {
-		f.processItem(value, deltas, Index(index))
-		patchedIndex++
+func positionOf(delta Delta) Position {
+	switch d := delta.(type) {
+	case *Added:
+		return d.Position
+	case *Deleted:
+		return d.Position
+	case *Modified:
+		return d.Position
+	case *Object:
+		return d.Position
+	case *Array:
+		return d.Position
+	case *Moved:
+		return d.NewPosition
 	}
+	panic("unknown delta")
+}
 
-	// additional Added
+func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
+	old, next := map[int]Delta{}, map[int]Delta{}
+	n := len(array)
 	for _, delta := range deltas {
+		idx := int(positionOf(delta).(Index))
 		switch d := delta.(type) {
+		case *Deleted:
+			old[idx] = d
+			n--
+			continue
 		case *Added:
-			// skip items already processed
-			if int(d.Position.(Index)) < len(array) {
-				continue
-			}
+			n++
+		case *Moved:
+			old[int(d.OldPosition.(Index))] = d
+		}
+		next[idx] = delta
+	}
+	for i, j := 0, 0; i < len(array) || j < n; {
+		if d := old[i]; d != nil {
+			f.printRecursive(strconv.Itoa(i), array[i], AsciiDeleted)
+			i++
+			continue
+		}
+		switch d := next[j].(type) {
+		case *Added:
+			f.printRecursive(strconv.Itoa(j), d.Value, AsciiAdded)
+			j++
+			continue
+		case *Moved:
+			f.printRecursive(strconv.Itoa(j), d.Value, AsciiAdded)
+			j++
+			continue
+		}
+		a, b := strconv.Itoa(i), strconv.Itoa(j)
+		label := a
+		if i != j && f.config.ShowArrayIndex {
+			label += " -> " + b
+		}
+		f.processItem(array[i], next[j], label, a, b)
+		i++
+		j++
+	}
+}
+
+func (f *asciiFormatter) processObject(object map[string]any, deltas []Delta) {
+	byName := map[string][]Delta{}
+	for _, d := range deltas {
+		if _, ok := d.(*Added); ok {
+			continue
+		}
+		name := string(positionOf(d).(Name))
+		byName[name] = append(byName[name], d)
+	}
+	for _, name := range sortedKeys(object) {
+		ds := byName[name]
+		if len(ds) == 0 {
+			f.processItem(object[name], nil, name, name, name)
+		}
+		for _, d := range ds {
+			f.processItem(object[name], d, name, name, name)
+		}
+	}
+	for _, delta := range deltas {
+		if d, ok := delta.(*Added); ok {
 			f.printRecursive(d.Position.String(), d.Value, AsciiAdded)
 		}
 	}
-
-	return nil
 }
 
-func (f *asciiFormatter) processObject(object map[string]any, deltas []Delta) error {
-	names := sortedKeys(object)
-	for _, name := range names {
-		value := object[name]
-		f.processItem(value, deltas, Name(name))
-	}
-
-	// Added
-	for _, delta := range deltas {
-		switch d := delta.(type) {
-		case *Added:
-			f.printRecursive(d.Position.String(), d.Value, AsciiAdded)
+func (f *asciiFormatter) processItem(value any, delta Delta, label, old, next string) {
+	switch d := delta.(type) {
+	case nil:
+		if !f.config.HideUnchangedProperties {
+			f.printRecursive(label, value, AsciiSame)
 		}
-	}
-
-	return nil
-}
-
-func (f *asciiFormatter) processItem(value any, deltas []Delta, position Position) error {
-	matchedDeltas := filterDeltasByPosition(deltas, position)
-	positionStr := position.String()
-	if len(matchedDeltas) > 0 {
-		for _, matchedDelta := range matchedDeltas {
-
-			switch d := matchedDelta.(type) {
-			case *Object:
-				switch value.(type) {
-				case map[string]any:
-					//ok
-				default:
-					return errors.New("Type mismatch")
-				}
-				o := value.(map[string]any)
-
-				f.newLine(AsciiSame)
-				f.printKey(positionStr)
-				f.print("{")
-				f.closeLine()
-				f.push(positionStr, len(o), false)
-				f.processObject(o, d.Deltas)
-				f.pop()
-				f.newLine(AsciiSame)
-				f.print("}")
-				f.printComma()
-				f.closeLine()
-
-			case *Array:
-				switch value.(type) {
-				case []any:
-					//ok
-				default:
-					return errors.New("Type mismatch")
-				}
-				a := value.([]any)
-
-				f.newLine(AsciiSame)
-				f.printKey(positionStr)
-				f.print("[")
-				f.closeLine()
-				f.push(positionStr, len(a), true)
-				f.processArray(a, d.Deltas)
-				f.pop()
-				f.newLine(AsciiSame)
-				f.print("]")
-				f.printComma()
-				f.closeLine()
-
-			case *Added:
-				f.printRecursive(positionStr, d.Value, AsciiAdded)
-				f.size[len(f.size)-1]++
-
-			case *Modified:
-				savedSize := f.size[len(f.size)-1]
-				f.printRecursive(positionStr, d.OldValue, AsciiDeleted)
-				f.size[len(f.size)-1] = savedSize
-				f.printRecursive(positionStr, d.NewValue, AsciiAdded)
-
-			case *Deleted:
-				f.printRecursive(positionStr, d.Value, AsciiDeleted)
-
-			default:
-				return errors.New("Unknown Delta type detected")
-			}
-
+	case *Deleted:
+		f.printRecursive(old, d.Value, AsciiDeleted)
+	case *Modified:
+		saved := f.size[len(f.size)-1]
+		f.printRecursive(old, d.OldValue, AsciiDeleted)
+		f.size[len(f.size)-1] = saved
+		f.printRecursive(next, d.NewValue, AsciiAdded)
+	case *Array, *Object:
+		_, array := d.(*Array)
+		open, close := "{", "}"
+		if array {
+			open, close = "[", "]"
 		}
-	} else if !f.config.HideUnchangedProperties {
-		f.printRecursive(positionStr, value, AsciiSame)
-	}
-
-	return nil
-}
-
-func filterDeltasByPosition(deltas []Delta, position Position) (results []Delta) {
-	results = make([]Delta, 0)
-	for _, delta := range deltas {
-		if delta.PositionMatches(position) {
-			results = append(results, delta)
+		f.newLine(AsciiSame)
+		f.printKey(label)
+		f.print(open)
+		f.closeLine()
+		if array {
+			a := value.([]any)
+			f.push(label, len(a), true)
+			f.processArray(a, d.(*Array).Deltas)
+		} else {
+			o := value.(map[string]any)
+			f.push(label, len(o), false)
+			f.processObject(o, d.(*Object).Deltas)
 		}
+		f.pop()
+		f.newLine(AsciiSame)
+		f.print(close)
+		f.printComma()
+		f.closeLine()
 	}
-	return
 }
 
 const (
@@ -249,7 +252,7 @@ func (f *asciiFormatter) closeLine() {
 	}
 
 	f.buffer.WriteString(f.line.marker)
-	for n := 0; n < f.line.indent; n++ {
+	for n := 0; n < min(64, f.line.indent); n++ {
 		f.buffer.WriteString("  ")
 	}
 	f.buffer.Write(f.line.buffer.Bytes())
@@ -321,8 +324,8 @@ func (f *asciiFormatter) printRecursive(name string, value any, marker string) {
 
 		size := len(v)
 		f.push("", size, true)
-		for _, item := range v {
-			f.printRecursive("", item, marker)
+		for idx, item := range v {
+			f.printRecursive(strconv.Itoa(idx), item, marker)
 		}
 		f.pop()
 
