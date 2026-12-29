@@ -65,7 +65,7 @@ func (f *asciiFormatter) compactStrings(old, next string, d *Modified) bool {
 		}
 		suffix -= 40
 	}
-	if prefix == 0 && suffix == 0 && !f.multiline(a) && !f.multiline(b) {
+	if prefix == 0 && suffix == 0 && !f.containsAny(a, "\r\n") && !f.containsAny(b, "\r\n") {
 		return false
 	}
 	f.block(AsciiDeleted, old, a[i:len(a)-j], prefix, suffix)
@@ -74,11 +74,11 @@ func (f *asciiFormatter) compactStrings(old, next string, d *Modified) bool {
 	return true
 }
 
-func (f *asciiFormatter) multiline(text string) bool {
+func (f *asciiFormatter) containsAny(text, chars string) bool {
 	for len(text) > 0 {
 		n := min(len(text), chunk)
 		f.pollBytes(n)
-		if strings.ContainsAny(text[:n], "\r\n") {
+		if strings.ContainsAny(text[:n], chars) {
 			return true
 		}
 		text = text[n:]
@@ -94,7 +94,7 @@ func (f *asciiFormatter) block(marker, key, text string, prefix, suffix int) {
 	f.push("", 0, false)
 	omitted := func(n int) {
 		if n > 0 {
-			f.addLineWith(marker, "... ["+strconv.Itoa(n)+" chars omitted] ...")
+			f.addLineWith(marker, "... ["+strconv.Itoa(n)+" unchanged chars omitted] ...")
 		}
 	}
 	omitted(prefix)

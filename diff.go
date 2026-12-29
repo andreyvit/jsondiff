@@ -1,6 +1,7 @@
 package jsondiff
 
 import (
+	"encoding/json"
 	"reflect"
 )
 
@@ -87,12 +88,14 @@ func (s *diffState) spend(n int64) bool {
 	return true
 }
 
-// Price entire subtrees before testing equality. A failed match can visit
+// Price entire subtrees independently of equality. A failed match can visit
 // keys in any order without changing how much budget remains.
 func weight(s *diffState, v any, limit int64) int64 {
 	s.tick()
 	n := int64(1)
 	switch x := v.(type) {
+	case json.Number:
+		n += int64(len(x))
 	case string:
 		n += int64(len(x))
 	case []any:
@@ -179,28 +182,20 @@ func compareRootArrays(s *diffState, a, b []any) Diff {
 	return compareArrayRange(s, a, b, true)
 }
 
-// Nested scans can revisit the same subtree at every level. Price both
-// containers before probing, independent of the map traversal order.
+// Equal subtrees are skipped for good. Only failed container probes
+// can repeat on descent, so charge their full left weight regardless of
+// where map iteration found the mismatch.
 func trimEqual(s *diffState, a, b any) bool {
+	if jsonEqual(s, a, b) {
+		return true
+	}
 	switch a.(type) {
 	case []any, map[string]any:
-		if reflect.TypeOf(a) != reflect.TypeOf(b) {
-			return false
-		}
-		w := weight(s, a, s.budget)
-		if !s.spend(w) {
-			return false
-		}
-		v := weight(s, b, s.budget)
-		if !s.spend(v) || w != v {
-			return false
-		}
-	case string:
-		if !s.spend(int64(len(a.(string)))) {
-			return false
+		if reflect.TypeOf(a) == reflect.TypeOf(b) {
+			s.spend(weight(s, a, s.budget))
 		}
 	}
-	return jsonEqual(s, a, b)
+	return false
 }
 func compareArrays(s *diffState, a, b []any) Diff {
 	return compareArrayRange(s, a, b, false)
@@ -305,14 +300,24 @@ func pairGap(s *diffState, out Diff, l, r []candidate) Diff {
 		if price <= s.budget {
 			s.spend(price)
 			allowance := price
+			// Splits may revisit unusually heavy rows. Pay only the overrun.
+			extra := s.budget / 2
 			s.large(m)
 			match = align(m, n, func(i, j int) int64 {
 				s.tick()
 				x, y := short[i], long[j]
-				if x.cost > allowance || y.cost > allowance-x.cost {
-					return -1
+				cost := x.cost + y.cost
+				if cost > allowance {
+					over := cost - allowance
+					if over > extra || over > s.budget {
+						return -1
+					}
+					s.spend(over)
+					extra -= over
+					allowance = 0
+				} else {
+					allowance -= cost
 				}
-				allowance -= x.cost + y.cost
 				if flip {
 					x, y = y, x
 				}

@@ -1,6 +1,7 @@
 package jsondiff
 
 import (
+	"encoding/json"
 	"math"
 	"reflect"
 )
@@ -33,6 +34,11 @@ func (s *diffState) fingerprint(v any) fingerprint {
 	case string:
 		if s.spend(int64(len(x))) {
 			f.hash = s.hashString(x)
+			f.weight += int64(len(x))
+		}
+	case json.Number:
+		if s.spend(int64(len(x))) {
+			f.hash = s.hashString(string(x)) ^ 0x8000000000000000
 			f.weight += int64(len(x))
 		}
 	case int:

@@ -2,6 +2,7 @@ package jsondiff
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"math"
 	"reflect"
@@ -138,7 +139,11 @@ func TestArrayWorkLimits(t *testing.T) {
 }
 
 func TestRecordAlignment(t *testing.T) {
-	for _, n := range []int{100, 600, 3000} {
+	for _, tc := range []struct{ n, heavy, size int }{
+		{10, 1, 5000}, {100, 50, 200},
+		{100, 0, 0}, {600, 0, 0}, {3000, 0, 0},
+	} {
+		n := tc.n
 		a, b := make([]any, n), make([]any, n+1)
 		b[0] = map[string]any{"extra": true}
 		for i := range a {
@@ -149,6 +154,10 @@ func TestRecordAlignment(t *testing.T) {
 			}
 			x["title"] = "item " + strconv.Itoa(i) + " A"
 			y["title"] = "item " + strconv.Itoa(i) + " B"
+			if i < tc.heavy {
+				body := strings.Repeat("x", tc.size)
+				x["field0"], y["field0"] = body, body
+			}
 			if n == 3000 {
 				y["title"] = x["title"]
 			}
@@ -249,5 +258,73 @@ func TestStationaryGap(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestNumberAlignment(t *testing.T) {
+	s := newState()
+	if s.fingerprint(json.Number("1")) == s.fingerprint("1") || weight(s, json.Number("123"), 100) != 4 {
+		t.Fatal("number fingerprint or weight")
+	}
+	a, b := make([]any, 200), make([]any, 201)
+	b[0] = map[string]any{"extra": true}
+	for i := range a {
+		x, y := map[string]any{}, map[string]any{}
+		for j := 0; j < 22; j++ {
+			key := "field" + strconv.Itoa(j)
+			v := json.Number(strconv.Itoa(i*22 + j))
+			x[key], y[key] = v, v
+		}
+		a[i], b[i+1] = x, y
+	}
+	b[200].(map[string]any)["field0"] = json.Number("-1")
+	d := CompareArrays(a, b)
+	if len(d) != 2 || d[0].(*Added).Position != Index(0) || d[1].(*Object).Position != Index(200) {
+		t.Fatal(len(d))
+	}
+}
+
+func TestUnchangedItemsLeaveBudgetForTags(t *testing.T) {
+	items := []any{map[string]any{"body": strings.Repeat("x", 2100000)}, 1}
+	a := map[string]any{"items": items, "tags": []any{"a", "b"}}
+	b := map[string]any{"items": items, "tags": []any{"new", "a", "b"}}
+	want := Diff{NewArray(Name("tags"), Diff{NewAdded(Index(0), "new")})}
+	if d := CompareObjects(a, b); !reflect.DeepEqual(d, want) {
+		t.Fatal(d)
+	}
+}
+
+func TestFilteredAdditions(t *testing.T) {
+	left := []any(nil)
+	d := CompareArrays(left, []any{"a", "b"})[1:]
+	if out := d.Format(left); out != " [\n+  \"b\"\n ]" {
+		t.Fatal(out)
+	}
+	if _, err := d.FormatContext(nil, left); err == nil || d.FormatTo(nil, io.Discard, left) == nil {
+		t.Fatal("accepted missing index")
+	}
+	d = Diff{NewAdded(Index(5), "c"), d[0]}
+	if out := d.Format(left, ShowArrayIndex); out != " [\n+  1: \"b\",\n+  5: \"c\"\n ]" {
+		t.Fatal(out)
+	}
+}
+
+type cancelWriter struct {
+	cancel context.CancelFunc
+	n      int
+}
+
+func (w *cancelWriter) Write(p []byte) (int, error) {
+	w.cancel()
+	w.n += len(p)
+	return len(p), nil
+}
+func TestPollBeforeWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := &cancelWriter{cancel: cancel}
+	a := []any{strings.Repeat("a", 16367), strings.Repeat("b", 16384)}
+	if err := (Diff{}).FormatTo(ctx, w, a); err != context.Canceled || w.n > chunk {
+		t.Fatal(err, w.n)
 	}
 }

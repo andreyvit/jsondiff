@@ -178,9 +178,9 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 
 		next[idx] = delta
 	}
-	// Remove invalid additions from the highest index down. Each one
+	// Set aside filtered additions from the highest index down. Each one
 	// reduces the target length and can invalidate another position.
-	var positions []int
+	var positions, trailing []int
 	for idx := range next {
 		f.tick()
 		if !f.require(idx < n) {
@@ -196,13 +196,15 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 		idx := positions[i]
 		switch d := next[idx].(type) {
 		case *Added:
+			trailing = append(trailing, idx)
 			n--
+			continue
 		case *Moved:
 			delete(old, int(d.OldPosition.(Index)))
 		}
 		delete(next, idx)
 	}
-	size := n + len(old)
+	size := n + len(old) + len(trailing)
 	if f.config.HideUnchangedProperties {
 		size = len(next) + len(old)
 	}
@@ -240,6 +242,10 @@ func (f *asciiFormatter) processArray(array []any, deltas []Delta) {
 		f.processItem(array[i], next[j], label, a, b)
 		i++
 		j++
+	}
+	for k := len(trailing) - 1; k >= 0; k-- {
+		idx := trailing[k]
+		f.printRecursive(strconv.Itoa(idx), next[idx].(*Added).Value, AsciiAdded)
 	}
 }
 
@@ -378,7 +384,7 @@ func (f *asciiFormatter) closeLine() {
 }
 func (f *asciiFormatter) printKey(name string) {
 	if !f.inArray[len(f.inArray)-1] {
-		if f.config.compact && f.multiline(name) {
+		if f.config.compact && f.containsAny(name, "\r\n\\") {
 			f.quoted(name)
 			f.print(": ")
 			return
@@ -413,6 +419,7 @@ func (f *asciiFormatter) printValue(value any) {
 func (f *asciiFormatter) print(a string) {
 	for len(a) > 0 {
 		size := min(len(a), chunk)
+		f.pollBytes(size)
 		n, err := io.WriteString(f.w, a[:size])
 		if err != nil {
 			f.fail(err)
@@ -420,7 +427,6 @@ func (f *asciiFormatter) print(a string) {
 		if n != size {
 			f.fail(io.ErrShortWrite)
 		}
-		f.pollBytes(size)
 		a = a[size:]
 	}
 }
@@ -466,7 +472,7 @@ func (f *asciiFormatter) printRecursive(name string, value any, marker string) {
 		f.closeLine()
 
 	default:
-		if text, ok := value.(string); ok && f.config.compact && f.multiline(text) {
+		if text, ok := value.(string); ok && f.config.compact && f.containsAny(text, "\r\n") {
 			f.block(marker, name, text, 0, 0)
 			return
 		}
