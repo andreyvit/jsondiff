@@ -1,45 +1,132 @@
 package jsondiff
 
-import "reflect"
+import (
+	"reflect"
+	"unicode/utf8"
+)
 
-func modifiedSimilarity(oldValue, newValue interface{}) float64 {
-	similarity := 0.3 // at least, they are at the same position
-	if reflect.TypeOf(oldValue) == reflect.TypeOf(newValue) {
-		similarity += 0.3 // types are same
-
-		switch oldValue.(type) {
+func unit(v float64) float64 {
+	if !(v > 0) {
+		return 0
+	}
+	return min(1, v)
+}
+func ratio(a, b float64) float64 {
+	if a == b {
+		return 1
+	}
+	r := a / b
+	if r > 1 {
+		r = 1 / r
+	}
+	return unit(r)
+}
+func similarity(s *diffState, d Delta) float64 {
+	var children []Delta
+	switch x := d.(type) {
+	case *Modified:
+		if reflect.TypeOf(x.OldValue) != reflect.TypeOf(x.NewValue) {
+			return .3
+		}
+		var r float64
+		switch v := x.OldValue.(type) {
 		case string:
-			similarity += 0.4 * stringSimilarity(oldValue.(string), newValue.(string))
+			r = stringSimilarity(s, v, x.NewValue.(string))
 		case float64:
-			ratio := oldValue.(float64) / newValue.(float64)
-			if ratio > 1 {
-				ratio = 1 / ratio
-			}
-			similarity += 0.4 * ratio
+			r = ratio(v, x.NewValue.(float64))
+		}
+		return .6 + float64(.4*r)
+	case *Moved:
+		return .6 + float64(.4*ratio(float64(x.OldPosition.(Index)), float64(x.NewPosition.(Index))))
+	case *Array:
+		children = x.Deltas
+	case *Object:
+		children = x.Deltas
+	default:
+		return unit(d.Similarity())
+	}
+	if len(children) == 0 {
+		return 1
+	}
+	var sum float64
+	for _, child := range children {
+		sum += similarity(s, child)
+	}
+	return unit(sum / float64(len(children)))
+}
+
+func stringSimilarity(s *diffState, a, b string) float64 {
+	if a == b {
+		return 1
+	}
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	common := 0
+	for len(a) > 0 && len(b) > 0 {
+		x, n := utf8.DecodeRuneInString(a)
+		y, m := utf8.DecodeRuneInString(b)
+		if x != y {
+			break
+		}
+		common++
+		a, b = a[n:], b[m:]
+	}
+	for len(a) > 0 && len(b) > 0 {
+		x, n := utf8.DecodeLastRuneInString(a)
+		y, m := utf8.DecodeLastRuneInString(b)
+		if x != y {
+			break
+		}
+		common++
+		a, b = a[:len(a)-n], b[:len(b)-m]
+	}
+	n, m := utf8.RuneCountInString(a), utf8.RuneCountInString(b)
+	matches := common
+	if n > 0 && m > 0 && s.budget > 0 {
+		if len(a) == n && len(b) == m && utf8.ValidString(a) && utf8.ValidString(b) {
+			matches += length(s, n, m, func(i, j int) bool { return a[i] == b[j] })
+		} else {
+			x, y := []rune(a), []rune(b)
+			matches += length(s, n, m, func(i, j int) bool { return x[i] == y[j] })
 		}
 	}
-	return similarity
+	return unit(float64(matches) / float64(n+common) * (float64(matches) / float64(m+common)))
 }
 
-func moveSimilarity(beforeIndex, afterIndex Index) float64 {
-	similarity := 0.6 // as type and contents are same
-	ratio := float64(beforeIndex) / float64(afterIndex)
-	if ratio > 1 {
-		ratio = 1 / ratio
+// Each reachable edit path supplies a lower bound even if we run out of work.
+func length(s *diffState, n, m int, eq func(int, int) bool) int {
+	var v []int
+	best := 0
+	for d := 0; d <= n+m; d++ {
+		if d >= len(v)/2 {
+			next := make([]int, 2*len(v)+5)
+			copy(next[len(next)/2-len(v)/2:], v)
+			v = next
+		}
+		for k := -d; k <= d; k += 2 {
+			if !s.spend(1) {
+				return best
+			}
+			x := advance(v, k, d)
+			y := x - k
+			if x > n || y > m {
+				v[len(v)/2+k] = x
+				continue
+			}
+			for x < n && y < m && eq(x, y) {
+				if !s.spend(1) {
+					return best
+				}
+				x++
+				y++
+				best = max(best, (x+y-d)/2)
+			}
+			v[len(v)/2+k] = x
+			if x == n && y == m {
+				return best
+			}
+		}
 	}
-	similarity += 0.4 * ratio
-	return similarity
-}
-
-func deltasSimilarity(deltas []Delta) float64 {
-	var similarity float64
-	for _, delta := range deltas {
-		similarity += delta.Similarity()
-	}
-	return similarity / float64(len(deltas))
-}
-
-func stringSimilarity(left, right string) (similarity float64) {
-	matchingLength := float64(lcsLength([]rune(left), []rune(right), func(a, b rune) bool { return a == b }))
-	return (matchingLength / float64(len(left))) * (matchingLength / float64(len(right)))
+	return best
 }

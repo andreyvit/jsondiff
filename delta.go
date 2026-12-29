@@ -42,17 +42,16 @@ func (d *Deleted) PositionMatches(pos Position) bool {
 
 // A Modified represents a field whose value is changed.
 type Modified struct {
-	Position   Position
-	OldValue   any
-	NewValue   any
-	similarity float64
+	Position Position
+	OldValue any
+	NewValue any
 }
 
 func NewModified(position Position, oldValue, newValue any) *Modified {
-	return &Modified{position, oldValue, newValue, modifiedSimilarity(oldValue, newValue)}
+	return &Modified{position, oldValue, newValue}
 }
 func (d *Modified) Similarity() float64 {
-	return d.similarity
+	return similarity(newState(), d)
 }
 func (d *Modified) PositionMatches(pos Position) bool {
 	return d.Position == pos
@@ -62,46 +61,43 @@ type Moved struct {
 	OldPosition Position
 	NewPosition Position
 	Value       any
-	similarity  float64
 }
 
 func NewMoved(oldPosition Position, newPosition Position, value any) *Moved {
-	return &Moved{oldPosition, newPosition, value, moveSimilarity(oldPosition.(Index), newPosition.(Index))}
+	return &Moved{oldPosition, newPosition, value}
 }
 func (d *Moved) Similarity() float64 {
-	return d.similarity
+	return similarity(newState(), d)
 }
 func (d *Moved) PositionMatches(pos Position) bool {
 	return d.NewPosition == pos
 }
 
 type Object struct {
-	Position   Position
-	Deltas     []Delta
-	similarity float64
+	Position Position
+	Deltas   []Delta
 }
 
 func NewObject(position Position, deltas []Delta) *Object {
-	return &Object{position, deltas, deltasSimilarity(deltas)}
+	return &Object{position, deltas}
 }
-func (d *Object) Similarity() (similarity float64) {
-	return d.similarity
+func (d *Object) Similarity() float64 {
+	return similarity(newState(), d)
 }
 func (d *Object) PositionMatches(pos Position) bool {
 	return d.Position == pos
 }
 
 type Array struct {
-	Position   Position
-	Deltas     []Delta
-	similarity float64
+	Position Position
+	Deltas   []Delta
 }
 
 func NewArray(position Position, deltas []Delta) *Array {
-	return &Array{position, deltas, deltasSimilarity(deltas)}
+	return &Array{position, deltas}
 }
 func (d *Array) Similarity() float64 {
-	return d.similarity
+	return similarity(newState(), d)
 }
 func (d *Array) PositionMatches(pos Position) bool {
 	return d.Position == pos
