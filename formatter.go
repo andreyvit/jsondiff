@@ -11,23 +11,43 @@ import (
 	"strings"
 )
 
-// FormatOption can be passed to Diff.Format. Treat these as opaque, i.e. don't rely on the underlying type or values of FormatOptions.
+// FormatOption configures [Diff.Format], [Diff.FormatContext], and
+// [Diff.FormatTo]. Treat these constants as opaque; do not rely on their
+// underlying type or integer values.
 type FormatOption int
 
 const (
+	// ShowArrayIndex prefixes array elements with their 0-based index. Unchanged
+	// or nested elements whose index shifted between left and right are labeled
+	// "old -> new".
 	ShowArrayIndex FormatOption = iota
+	// Colored wraps added and deleted lines in ANSI SGR escape sequences taken
+	// from [AsciiStyles].
 	Colored
+	// HideUnchangedProperties omits unchanged object properties and unchanged
+	// array elements from the formatted output.
 	HideUnchangedProperties
-	// CompactModifiedStrings displays multiline or abbreviated string changes
-	// as literal | lines. Join their contents with newlines. A final empty |
-	// line represents a trailing newline. CR and CRLF become LF. Changes only to
-	// line endings use escaped quotes. Shared runs longer than 256 runes
-	// at either end retain 40 runes next to the change.
+	// CompactModifiedStrings displays multiline strings (including added, deleted,
+	// and unchanged values) and modified strings with a shared prefix or suffix
+	// over 256 runes as literal | gutter lines, preserving <, >, and & without
+	// escaping. Join the contents after | with newlines; a final empty | line
+	// represents a trailing newline. CR and CRLF normalize to LF, except changes
+	// that differ only in line endings, which use Go-quoted strings. Shared prefix
+	// or suffix runs longer than 256 runes are abbreviated with
+	// "... [N unchanged chars omitted] ...", keeping 40 runes of context next to
+	// the change. Object keys containing CR, LF, or backslash are Go-escaped.
 	CompactModifiedStrings
 )
 
-// Format ignores incompatible deltas and panics for unsupported input types.
-// Use FormatContext or FormatTo to validate delta positions.
+// Format renders diff against left (the original "before" value passed to
+// [CompareObjects] or [CompareArrays]) as human-readable text.
+//
+// Output is meant for display, not for parsing as JSON. Format ignores
+// incompatible deltas (while still rendering filtered out-of-range array
+// additions) and panics if left is neither map[string]any nor []any. Use
+// [Diff.FormatContext] or [Diff.FormatTo] to validate delta types, positions,
+// and input types (without checking stored values such as Modified.OldValue
+// against left) or to support cancellation.
 func (diff Diff) Format(left any, opts ...FormatOption) string {
 	var out strings.Builder
 	err := diff.format(nil, &out, left, true, opts...)
@@ -37,7 +57,11 @@ func (diff Diff) Format(left any, opts ...FormatOption) string {
 	return out.String()
 }
 
-// FormatContext formats a diff atomically, returning an empty string on error.
+// FormatContext validates input types, delta types, and positions (without
+// checking stored values against left) and formats diff atomically, returning an
+// empty string and an error on invalid input, mismatched deltas, or observed
+// context cancellation. A nil context is equivalent to context.Background().
+// Context errors are returned directly as ctx.Err().
 func (diff Diff) FormatContext(ctx context.Context, left any, opts ...FormatOption) (string, error) {
 	var b strings.Builder
 	if err := diff.FormatTo(ctx, &b, left, opts...); err != nil {
@@ -46,9 +70,17 @@ func (diff Diff) FormatContext(ctx context.Context, left any, opts ...FormatOpti
 	return b.String(), nil
 }
 
-// FormatTo streams a diff to w. Errors can leave a partial prefix in w.
-// For files and sockets, wrap w in a bufio.Writer and flush it afterward.
-// A nil context is equivalent to context.Background().
+// FormatTo validates input types, delta types, and positions (without checking
+// stored values against left) and streams formatted output to w in bounded
+// chunks, polling ctx cooperatively. A nil context is equivalent to
+// context.Background().
+//
+// Pre-write errors (a nil writer, a pre-cancelled context, or an unsupported
+// left type) return without writing to w. Mid-stream errors (invalid or
+// mismatched deltas, writer failures, or observed cancellation) can leave a
+// partial prefix in w. For files and sockets, wrap w in a bufio.Writer and flush
+// it afterward. To cap output size, wrap w in a writer that enforces a byte
+// limit.
 func (diff Diff) FormatTo(ctx context.Context, w io.Writer, left any, opts ...FormatOption) (err error) {
 	return diff.format(ctx, w, left, false, opts...)
 }
@@ -335,12 +367,22 @@ func (f *asciiFormatter) processItem(value any, delta Delta, label, old, next st
 	}
 }
 
+// Line-prefix markers emitted in column 0 of formatted diff output.
 const (
-	AsciiSame    = " "
-	AsciiAdded   = "+"
+	// AsciiSame marks unchanged lines and structural braces or brackets.
+	AsciiSame = " "
+	// AsciiAdded marks added lines.
+	AsciiAdded = "+"
+	// AsciiDeleted marks deleted lines.
 	AsciiDeleted = "-"
 )
 
+// AsciiStyles maps line-prefix markers to ANSI SGR parameter codes (written as
+// \x1b[<code>m ... \x1b[0m) when [Colored] is enabled. By default it styles
+// [AsciiAdded] and [AsciiDeleted]; any marker present in the map (such as
+// [AsciiSame]) is styled when [Colored] is set.
+//
+// Do not mutate AsciiStyles concurrently with formatting calls.
 var AsciiStyles = map[string]string{
 	AsciiAdded:   "30;42",
 	AsciiDeleted: "30;41",

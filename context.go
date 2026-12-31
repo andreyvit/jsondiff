@@ -49,8 +49,14 @@ func (p *progress) large(n int) {
 	}
 }
 
-// CompareObjectsContext compares objects, returning no diff on cancellation.
-// A nil context is equivalent to context.Background().
+// CompareObjectsContext compares two decoded JSON objects like [CompareObjects],
+// polling ctx cooperatively with no background goroutines.
+//
+// A nil context is equivalent to context.Background(). If ctx is already done on
+// entry or a poll finds ctx done, it returns nil and ctx.Err() directly (so
+// errors.Is matches context.Canceled or context.DeadlineExceeded) with no partial
+// [Diff]. Exhausting the internal matching work budget falls back to a coarser
+// complete diff and returns err == nil.
 func CompareObjectsContext(ctx context.Context, left, right map[string]any) (d Diff, err error) {
 	s := newState()
 	defer s.finish(&err)
@@ -58,8 +64,14 @@ func CompareObjectsContext(ctx context.Context, left, right map[string]any) (d D
 	return compareObjects(s, left, right), nil
 }
 
-// CompareArraysContext compares arrays, returning no diff on cancellation.
-// A nil context is equivalent to context.Background().
+// CompareArraysContext compares two decoded JSON arrays like [CompareArrays],
+// polling ctx cooperatively with no background goroutines.
+//
+// A nil context is equivalent to context.Background(). If ctx is already done on
+// entry or a poll finds ctx done, it returns nil and ctx.Err() directly (so
+// errors.Is matches context.Canceled or context.DeadlineExceeded) with no partial
+// [Diff]. Exhausting the internal matching work budget falls back to a coarser
+// complete diff and returns err == nil.
 func CompareArraysContext(ctx context.Context, left, right []any) (d Diff, err error) {
 	s := newState()
 	defer s.finish(&err)

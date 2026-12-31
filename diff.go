@@ -5,10 +5,21 @@ import (
 	"reflect"
 )
 
+// Diff is the slice of [Delta] values describing differences between two decoded
+// JSON objects or arrays. An empty Diff means the inputs are equal.
+//
 // Diff retains input values. Treat inputs and deltas as immutable, including
 // during formatting and on-demand similarity scoring.
 type Diff []Delta
 
+// CompareObjects compares two decoded JSON objects and returns a non-nil [Diff]
+// (empty when equal). Deltas are emitted in deterministic sorted key order:
+// changes and deletions in sorted left-key order, followed by additions in sorted
+// right-key order. Nested array matching runs under a shared deterministic work
+// budget and falls back to coarser positional matching if exhausted.
+//
+// Use [CompareObjectsContext] when comparison must respect cancellation or a
+// deadline.
 func CompareObjects(left, right map[string]any) Diff {
 	return compareObjects(newState(), left, right)
 }
@@ -169,6 +180,13 @@ type candidate struct {
 	cost           int64
 }
 
+// CompareArrays compares two decoded JSON arrays and returns a non-nil [Diff]
+// (empty when equal). Matching uses linear-space LCS, move detection, and
+// similarity alignment under a shared deterministic work budget, falling back to
+// coarser positional matching on huge inputs if the budget is exhausted.
+//
+// Use [CompareArraysContext] when comparison must respect cancellation or a
+// deadline.
 func CompareArrays(left, right []any) Diff {
 	if len(left) == 0 && len(right) == 0 {
 		return Diff{}

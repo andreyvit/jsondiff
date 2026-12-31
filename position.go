@@ -2,40 +2,56 @@ package jsondiff
 
 import "strconv"
 
-// A Position represents the position of a Delta in an object or an array.
+// Position identifies where a [Delta] applies within a JSON object ([Name]) or
+// array ([Index]).
 type Position interface {
-	// String returns the position as a string
+	// String returns the property name or decimal array index.
 	String() (name string)
 
+	// Equal reports whether the receiver equals another. Built-in implementations
+	// ([Name] and [Index]) panic if another has a different concrete type.
 	Equal(another Position) bool
 
-	// CompareTo returns a true if the Position is smaller than another Position.
-	// This function is used to sort Positions by the sort package.
+	// CompareTo reports whether the receiver sorts before another. Built-in
+	// implementations ([Name] and [Index]) panic if another has a different
+	// concrete type.
 	CompareTo(another Position) bool
 }
 
-// A Name is a Postition with a string, which means the delta is in an object.
+// Name is a [Position] identifying a property name in a JSON object.
 type Name string
 
+// String returns the property name as a string.
 func (n Name) String() (name string) {
 	return string(n)
 }
+
+// Equal reports whether n equals another. It panics if another is not a [Name].
 func (n Name) Equal(another Position) bool {
 	return n == another.(Name)
 }
+
+// CompareTo reports whether n is lexicographically less than another. It panics
+// if another is not a [Name].
 func (n Name) CompareTo(another Position) bool {
 	return n < another.(Name)
 }
 
-// A Index is a Position with an int value, which means the Delta is in an Array.
+// Index is a [Position] identifying a 0-based element index in a JSON array.
 type Index int
 
+// String returns the decimal representation of i.
 func (i Index) String() string {
 	return strconv.Itoa(int(i))
 }
+
+// Equal reports whether i equals another. It panics if another is not an [Index].
 func (i Index) Equal(another Position) bool {
 	return i == another.(Index)
 }
+
+// CompareTo reports whether i is less than another. It panics if another is not
+// an [Index].
 func (i Index) CompareTo(another Position) bool {
 	return i < another.(Index)
 }
